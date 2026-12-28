@@ -1,0 +1,71 @@
+# Checks every pull request and every push to main: the code is formatted,
+# tidy, vetted and linted, the tests pass with the race detector, and the real
+# Cluster Autoscaler scales the fake's node pools through the adapter.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: 'actions/checkout@v4'
+
+      - name: Go
+        uses: 'actions/setup-go@v5'
+        with:
+          go-version-file: go.mod
+
+      - name: Formatting and modules
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [[ -n "${unformatted}" ]]; then
+            echo "not gofmt-formatted:"; echo "${unformatted}"; exit 1
+          fi
+          go mod tidy -diff
+
+      - name: Vet
+        run: go vet -tags e2e ./...
+
+      - name: Lint
+        uses: 'golangci/golangci-lint-action@v8'
+        with:
+          version: v2.15.0
+
+      - name: Tests
+        run: go test -race ./...
+
+      - name: Build
+        run: go build -o /dev/null ./cmd/origincloud-cluster-autoscaler
+
+  e2e:
+    name: Cluster Autoscaler ${{ matrix.version }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # The releases the README names.
+        version: ['1.35.3', '1.36.2', '1.37.0']
+    steps:
+      - name: Checkout
+        uses: 'actions/checkout@v4'
+
+      - name: Go
+        uses: 'actions/setup-go@v5'
+        with:
+          go-version-file: go.mod
+
+      - name: Scale with the real autoscaler
+        run: hack/e2e.sh "${{ matrix.version }}"

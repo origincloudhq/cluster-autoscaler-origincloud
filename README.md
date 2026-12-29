@@ -16,6 +16,8 @@ runs unchanged, with the adapter beside it in the same Pod.
 - It raises a pool's node count with the pool's `:resize` method, and removes
   the nodes the autoscaler chooses with `:removeNodes`. It never changes a pool
   whose autoscaling is off.
+- A pool's nodes and their states are the ones the Kubernetes API shows. The
+  adapter needs no permission on the instances.
 - Nodes are matched to instances by their provider ID,
   `origincloud://projects/{project}/zones/{zone}/instances/{instance}`, as
   Origin Cloud's cloud controller manager sets it.
@@ -76,10 +78,8 @@ token of a `WORKLOAD` service account, which needs a federated credential that
 trusts the Pod's service account. The file is read again at every exchange, so
 a renewed token is picked up. No token is logged.
 
-The service account needs these permissions in the cluster's project:
-
-- `kubernetes.node_pool.get`, `list`, `resize` and `remove_nodes`
-- `compute.instance.list`
+The service account needs `kubernetes.node_pool.get`, `list`, `resize` and
+`remove_nodes` on the cluster, and no other permission.
 
 ### In the autoscaler's Pod
 
@@ -138,11 +138,9 @@ Run the release of your cluster's Kubernetes minor version.
 
 ## Limits
 
-- What the adapter knows of a refused launch is in its memory. After a restart,
-  nodes that can't be launched show as still coming, and the autoscaler gives
-  them up after `--max-node-provision-time` (15 minutes).
-- An instance that is being drained after `:removeNodes` is also only known to
-  be on its way out until a restart.
+What the adapter knows of a refused launch is in its memory. After a restart,
+nodes that can't be launched show as still coming, and the autoscaler gives
+them up after `--max-node-provision-time` (15 minutes).
 
 ## Verify the image
 

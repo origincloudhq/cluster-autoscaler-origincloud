@@ -6,7 +6,6 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
-	computev1beta1 "go.origincloud.eu/sdk/compute/v1beta1"
 	"go.origincloud.eu/sdk/core"
 	kubernetesv1beta1 "go.origincloud.eu/sdk/kubernetes/v1beta1"
 	"google.golang.org/grpc/codes"
@@ -139,8 +138,8 @@ func (p *Provider) NodeGroupDecreaseTargetSize(ctx context.Context, req *protos.
 		return nil, err
 	}
 	count := int64(g.pool.GetNodeCount()) + int64(delta)
-	if count < int64(p.staying(id, g)) {
-		return nil, status.Errorf(codes.InvalidArgument, "%d nodes are fewer than the %d that are launched", count, p.staying(id, g))
+	if count < int64(staying(g)) {
+		return nil, status.Errorf(codes.InvalidArgument, "%d nodes are fewer than the %d that are launched", count, staying(g))
 	}
 	if minimum := g.pool.GetAutoscaling().GetMinNodeCount(); count < int64(minimum) {
 		return nil, status.Errorf(codes.InvalidArgument, "%d nodes are below the minimum of %d", count, minimum)
@@ -157,7 +156,7 @@ func (p *Provider) gaveUp(id string, g *group) {
 	st := p.stateOf(id)
 	st.attempt++
 	st.epoch++
-	if p.shortage(id, g) == 0 {
+	if shortage(g) == 0 {
 		st.failure = ""
 	}
 }
@@ -180,7 +179,7 @@ func (p *Provider) NodeGroupDeleteNodes(ctx context.Context, req *protos.NodeGro
 	}
 
 	st := p.stateOf(id)
-	var remove []string
+	var remove []*kubernetesv1beta1.NodePool_Node
 	placeholders := map[int]bool{}
 	for _, node := range req.GetNodes() {
 		providerID := node.GetProviderID()
@@ -194,12 +193,12 @@ func (p *Provider) NodeGroupDeleteNodes(ctx context.Context, req *protos.NodeGro
 			}
 			continue
 		}
-		index := slices.IndexFunc(g.instances, func(in *computev1beta1.Instance) bool { return providerIDScheme+in.GetName() == providerID })
+		index := slices.IndexFunc(g.pool.GetNodes(), func(n *kubernetesv1beta1.NodePool_Node) bool { return providerIDOf(n.GetInstance()) == providerID })
 		if index < 0 {
 			return nil, status.Errorf(codes.InvalidArgument, "node %s (provider ID %q) is not a node of node pool %s", node.GetName(), providerID, id)
 		}
-		if instance := g.instances[index]; !p.leaving(id, instance) && !slices.Contains(remove, instance.GetName()) {
-			remove = append(remove, instance.GetName())
+		if n := g.pool.GetNodes()[index]; !leaving(n) && !slices.Contains(remove, n) {
+			remove = append(remove, n)
 		}
 	}
 
@@ -208,28 +207,29 @@ func (p *Provider) NodeGroupDeleteNodes(ctx context.Context, req *protos.NodeGro
 		if int(g.pool.GetNodeCount())-len(remove) < minimum {
 			return nil, status.Errorf(codes.FailedPrecondition, "removing %d nodes would leave node pool %s below its minimum of %d", len(remove), id, minimum)
 		}
-		full := make([]string, len(remove))
-		for i, name := range remove {
-			full[i] = computeHost + name
+		instances := make([]string, len(remove))
+		for i, node := range remove {
+			instances[i] = node.GetInstance()
 		}
 		op, err := p.pools.RemoveNodes(ctx, &kubernetesv1beta1.RemoveNodesRequest{
 			Name:      g.pool.GetName(),
-			Instances: full,
+			Instances: instances,
 			RequestId: uuid.NewString(),
 		})
 		if err != nil {
 			return nil, apiError(err)
 		}
-		p.log.Info("removing nodes", "pool", g.pool.GetName(), "instances", remove, "operation", op.Name())
-		for _, name := range remove {
-			st.removing[name] = true
+		p.log.Info("removing nodes", "pool", g.pool.GetName(), "instances", instances, "operation", op.Name())
+		// What the API shows from now on, until the pool is read again.
+		for _, node := range remove {
+			node.State = kubernetesv1beta1.NodePool_Node_REMOVING
 		}
 		g.pool.NodeCount -= int32(len(remove))
 	}
 
 	// Only nodes that have no instance can be given up, and not below the
 	// minimum.
-	if n := min(len(placeholders), p.shortage(id, g), int(g.pool.GetNodeCount())-minimum); n > 0 {
+	if n := min(len(placeholders), shortage(g), int(g.pool.GetNodeCount())-minimum); n > 0 {
 		if len(remove) > 0 {
 			if err := p.fresh(ctx, g); err != nil {
 				return nil, err

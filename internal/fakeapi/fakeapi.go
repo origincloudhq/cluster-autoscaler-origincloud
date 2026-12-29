@@ -1,7 +1,8 @@
 // Package fakeapi is a fake of the parts of Origin Cloud's REST APIs the
-// adapter calls, for tests: the STS token exchange, node pools and their
-// operations, a zone's instances and the instance catalog. It behaves as the
-// API documents: what it refuses, and how.
+// adapter calls, for tests: the STS token exchange, node pools with their
+// nodes and operations, and the instance catalog. It behaves as the API
+// documents: what it refuses, and how. It refuses to list instances, which the
+// adapter has no permission for.
 package fakeapi
 
 import (
@@ -34,8 +35,6 @@ const (
 	Cluster = "projects/" + Project + "/regions/" + Region + "/clusters/cls-test"
 )
 
-const nodePoolTag = "kubernetes.origincloudapis.eu/node-pool"
-
 // Server is the fake. Its methods are safe for concurrent use.
 type Server struct {
 	// URL is the base URL of every API of the fake.
@@ -45,7 +44,6 @@ type Server struct {
 
 	mu         sync.Mutex
 	pools      []*kubernetesv1beta1.NodePool
-	instances  []*computev1beta1.Instance
 	types      map[string]*computev1beta1.InstanceType
 	operations map[string]*longrunningpb.Operation
 	refused    map[string]string
@@ -55,6 +53,7 @@ type Server struct {
 	tokens     int
 	lifetime   int
 	failing    bool
+	draining   bool
 }
 
 // New starts a fake with the instance types `gp1.core.2` (2 vCPU, 8 GiB).
@@ -79,7 +78,7 @@ func (s *Server) Close() { s.http.Close() }
 // PoolName returns the name of the cluster's pool of id.
 func PoolName(id string) string { return Cluster + "/nodePools/" + id }
 
-// AddPool adds a running pool with the instances of its node count. Its name,
+// AddPool adds a running pool with the nodes of its node count. Its name,
 // zone and instance type are filled in when empty.
 func (s *Server) AddPool(id string, pool *kubernetesv1beta1.NodePool) {
 	s.mu.Lock()
@@ -115,29 +114,40 @@ func (s *Server) Pool(id string) *kubernetesv1beta1.NodePool {
 	return proto.Clone(s.pool(PoolName(id))).(*kubernetesv1beta1.NodePool)
 }
 
-// Instances returns copies of the pool's instances, or of every instance for
-// an empty id.
-func (s *Server) Instances(id string) []*computev1beta1.Instance {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []*computev1beta1.Instance
-	for _, instance := range s.instances {
-		if id == "" || instance.Tags[nodePoolTag] == fullPoolName(PoolName(id)) {
-			out = append(out, proto.Clone(instance).(*computev1beta1.Instance))
-		}
-	}
-	return out
+// Nodes returns copies of the nodes of the pool of id, the first launched
+// first.
+func (s *Server) Nodes(id string) []*kubernetesv1beta1.NodePool_Node {
+	return s.Pool(id).GetNodes()
 }
 
-// SetInstanceState changes the state of the instance named.
-func (s *Server) SetInstanceState(name string, state computev1beta1.Instance_State) {
+// SetNodeState changes the state of the node whose instance is named.
+func (s *Server) SetNodeState(instance string, state kubernetesv1beta1.NodePool_Node_State) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, instance := range s.instances {
-		if instance.Name == name {
-			instance.State = state
+	for _, pool := range s.pools {
+		for _, node := range pool.Nodes {
+			if node.Instance == instance {
+				node.State = state
+			}
 		}
 	}
+}
+
+// Drain keeps the nodes that are removed from now on, as REMOVING, while on:
+// as long as draining them takes. Turning it off deletes their instances.
+func (s *Server) Drain(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.draining = on
+	if !on {
+		for _, pool := range s.pools {
+			pool.Nodes = slices.DeleteFunc(pool.Nodes, removing)
+		}
+	}
+}
+
+func removing(node *kubernetesv1beta1.NodePool_Node) bool {
+	return node.State == kubernetesv1beta1.NodePool_Node_REMOVING
 }
 
 // RefuseLaunches makes every launch in the pool fail with reason, as for a
@@ -178,8 +188,6 @@ func (s *Server) Calls() []string {
 	return slices.Clone(s.calls)
 }
 
-func fullPoolName(name string) string { return "//kubernetes.origincloudapis.eu/" + name }
-
 // pool returns the pool named, or nil. s.mu is held.
 func (s *Server) pool(name string) *kubernetesv1beta1.NodePool {
 	for _, pool := range s.pools {
@@ -193,18 +201,17 @@ func (s *Server) pool(name string) *kubernetesv1beta1.NodePool {
 func (s *Server) launch(pool *kubernetesv1beta1.NodePool) {
 	s.serial++
 	zone := pool.Zone[strings.LastIndexByte(pool.Zone, '/')+1:]
-	s.instances = append(s.instances, &computev1beta1.Instance{
-		Name:         fmt.Sprintf("projects/%s/zones/%s/instances/i-%04d", Project, zone, s.serial),
-		InstanceType: pool.InstanceType,
-		State:        computev1beta1.Instance_RUNNING,
-		Tags:         map[string]string{nodePoolTag: fullPoolName(pool.Name)},
+	pool.Nodes = append(pool.Nodes, &kubernetesv1beta1.NodePool_Node{
+		Instance: fmt.Sprintf("//compute.origincloudapis.eu/projects/%s/zones/%s/instances/i-%04d", Project, zone, s.serial),
+		State:    kubernetesv1beta1.NodePool_Node_RUNNING,
 	})
 }
 
-func (s *Server) launched(pool *kubernetesv1beta1.NodePool) int32 {
+// launched counts the nodes that stay in the pool.
+func launched(pool *kubernetesv1beta1.NodePool) int32 {
 	var n int32
-	for _, instance := range s.instances {
-		if instance.Tags[nodePoolTag] == fullPoolName(pool.Name) {
+	for _, node := range pool.Nodes {
+		if !removing(node) {
 			n++
 		}
 	}
@@ -226,6 +233,8 @@ func refuse(reason, format string, args ...any) *apiError {
 		e.status, e.code = http.StatusNotFound, code.Code_NOT_FOUND
 	case "CONFLICT":
 		e.status, e.code = http.StatusConflict, code.Code_FAILED_PRECONDITION
+	case "FORBIDDEN":
+		e.status, e.code = http.StatusForbidden, code.Code_PERMISSION_DENIED
 	case "UNAUTHORIZED":
 		e.status, e.code = http.StatusUnauthorized, code.Code_UNAUTHENTICATED
 	case "SERVICE_UNAVAILABLE":
@@ -298,7 +307,7 @@ func (s *Server) route(r *http.Request) (proto.Message, *apiError) {
 			return t, nil
 		}
 	case r.Method == http.MethodGet && len(parts) == 5 && parts[2] == "zones" && parts[4] == "instances":
-		return s.listInstances(r, parts[0]+"/"+parts[1]+"/"+parts[2]+"/"+parts[3]+"/instances/"), nil
+		return nil, refuse("FORBIDDEN", "permission compute.instance.list is missing")
 	case verb == "wait" && s.operations[path] != nil:
 		return s.operations[path], nil
 	case strings.HasPrefix(path, Cluster+"/nodePools/"):
@@ -353,17 +362,6 @@ func (s *Server) listPools(r *http.Request) proto.Message {
 	return &kubernetesv1beta1.ListNodePoolsResponse{NodePools: s.pools[from:to], NextPageToken: next}
 }
 
-func (s *Server) listInstances(r *http.Request, prefix string) proto.Message {
-	var in []*computev1beta1.Instance
-	for _, instance := range s.instances {
-		if strings.HasPrefix(instance.Name, prefix) {
-			in = append(in, instance)
-		}
-	}
-	from, to, next := page(r, len(in))
-	return &computev1beta1.ListInstancesResponse{Instances: in[from:to], NextPageToken: next}
-}
-
 func (s *Server) scalable(pool *kubernetesv1beta1.NodePool) *apiError {
 	if pool.Upgrade != nil || pool.State == kubernetesv1beta1.NodePool_FAILED || pool.State == kubernetesv1beta1.NodePool_DELETING {
 		return refuse("CONFLICT", "the node pool can't be scaled now")
@@ -383,13 +381,13 @@ func (s *Server) resize(pool *kubernetesv1beta1.NodePool, req *kubernetesv1beta1
 		return nil, refuse("CONFLICT", "the node pool has %d nodes, not %d", pool.NodeCount, req.ExpectedNodeCount)
 	case req.NodeCount < a.MinNodeCount || req.NodeCount > a.MaxNodeCount:
 		return nil, refuse("CONFLICT", "%d is outside %d to %d", req.NodeCount, a.MinNodeCount, a.MaxNodeCount)
-	case req.NodeCount < pool.NodeCount && req.NodeCount < s.launched(pool):
-		return nil, refuse("CONFLICT", "%d nodes are launched", s.launched(pool))
+	case req.NodeCount < pool.NodeCount && req.NodeCount < launched(pool):
+		return nil, refuse("CONFLICT", "%d nodes are launched", launched(pool))
 	}
 	s.calls = append(s.calls, fmt.Sprintf("resize %s %d->%d", id(pool), pool.NodeCount, req.NodeCount))
 	pool.NodeCount = req.NodeCount
 
-	missing := pool.NodeCount - s.launched(pool)
+	missing := pool.NodeCount - launched(pool)
 	if reason := s.refused[pool.Name]; reason != "" && missing > 0 {
 		pool.State, pool.StateReason = kubernetesv1beta1.NodePool_UPDATING, reason+"; trying again in 1m0s"
 		return s.operation(&rpcstatus.Status{Code: int32(code.Code_FAILED_PRECONDITION), Message: "a node can't be launched: " + reason}), nil
@@ -405,27 +403,32 @@ func (s *Server) removeNodes(pool *kubernetesv1beta1.NodePool, req *kubernetesv1
 	if err := s.scalable(pool); err != nil {
 		return nil, err
 	}
-	var names []string
-	for _, full := range req.Instances {
-		name, ok := strings.CutPrefix(full, "//compute.origincloudapis.eu/")
-		index := slices.IndexFunc(s.instances, func(i *computev1beta1.Instance) bool {
-			return i.Name == name && i.Tags[nodePoolTag] == fullPoolName(pool.Name)
-		})
-		if !ok || index < 0 {
-			return nil, refuse("BAD_REQUEST", "%s is not a node of the node pool", full)
+	var chosen []*kubernetesv1beta1.NodePool_Node
+	for _, instance := range req.Instances {
+		index := slices.IndexFunc(pool.Nodes, func(n *kubernetesv1beta1.NodePool_Node) bool { return n.Instance == instance })
+		if index < 0 {
+			return nil, refuse("BAD_REQUEST", "%s is not a node of the node pool", instance)
 		}
-		names = append(names, name)
+		// One that is being removed already isn't counted again.
+		if node := pool.Nodes[index]; !removing(node) {
+			chosen = append(chosen, node)
+		}
 	}
-	if len(names) == 0 {
+	if len(req.Instances) == 0 {
 		return nil, refuse("BAD_REQUEST", "no instances")
 	}
-	count := pool.NodeCount - int32(len(names))
+	count := pool.NodeCount - int32(len(chosen))
 	if a := pool.Autoscaling; a != nil && count < a.MinNodeCount {
 		return nil, refuse("CONFLICT", "%d is below the minimum of %d", count, a.MinNodeCount)
 	}
-	s.instances = slices.DeleteFunc(s.instances, func(i *computev1beta1.Instance) bool { return slices.Contains(names, i.Name) })
+	for _, node := range chosen {
+		node.State = kubernetesv1beta1.NodePool_Node_REMOVING
+	}
+	if !s.draining {
+		pool.Nodes = slices.DeleteFunc(pool.Nodes, removing)
+	}
 	pool.NodeCount = count
-	s.calls = append(s.calls, fmt.Sprintf("removeNodes %s %d", id(pool), len(names)))
+	s.calls = append(s.calls, fmt.Sprintf("removeNodes %s %d", id(pool), len(chosen)))
 	return s.operation(nil), nil
 }
 

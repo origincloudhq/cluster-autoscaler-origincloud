@@ -18,10 +18,6 @@ const (
 
 	computeHost    = "//compute.origincloudapis.eu/"
 	kubernetesHost = "//kubernetes.origincloudapis.eu/"
-
-	// nodePoolTag is the tag every instance of a node pool carries, with the
-	// pool's full name.
-	nodePoolTag = "kubernetes.origincloudapis.eu/node-pool"
 )
 
 // Cluster names the cluster whose node pools are served.
@@ -51,6 +47,12 @@ func (c Cluster) String() string {
 // lastSegment returns what a name ends in after its last `/`.
 func lastSegment(name string) string {
 	return name[strings.LastIndexByte(name, '/')+1:]
+}
+
+// providerIDOf returns the provider ID of a node whose instance is named by
+// its full name.
+func providerIDOf(instance string) string {
+	return providerIDScheme + strings.TrimPrefix(instance, computeHost)
 }
 
 // placeholderID returns the ID of the i-th node a pool is short of. The

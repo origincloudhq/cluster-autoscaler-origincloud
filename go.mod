@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	cloud.google.com/go/longrunning v1.4.0
 	github.com/google/uuid v1.6.0
-	go.origincloud.eu/sdk v0.151.0
+	go.origincloud.eu/sdk v0.163.0
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261026165753-2ffab32bce7e
 	google.golang.org/grpc v1.83.2
 	google.golang.org/protobuf v1.36.12

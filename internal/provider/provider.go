@@ -2,16 +2,14 @@
 // CloudProvider contract for the node pools of one Origin Cloud Kubernetes
 // cluster.
 //
-// The autoscaler calls Refresh before every loop. Refresh reads the pools and
-// their instances, and the other calls answer from what it read.
+// The autoscaler calls Refresh before every loop. Refresh reads the pools with
+// their nodes, and the other calls answer from what it read.
 package provider
 
 import (
 	"context"
 	"fmt"
 	"log/slog"
-	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -28,11 +26,10 @@ import (
 type Provider struct {
 	protos.UnimplementedCloudProviderServer
 
-	cluster   Cluster
-	pools     *kubernetesv1beta1.NodePoolClient
-	instances *computev1beta1.InstanceClient
-	types     *computev1beta1.InstanceTypeClient
-	log       *slog.Logger
+	cluster Cluster
+	pools   *kubernetesv1beta1.NodePoolClient
+	types   *computev1beta1.InstanceTypeClient
+	log     *slog.Logger
 
 	// ctx ends the waits on operations.
 	ctx     context.Context
@@ -51,10 +48,9 @@ type Provider struct {
 	instanceTypes map[string]*computev1beta1.InstanceType
 }
 
-// group is a node pool that is a node group, with its instances.
+// group is a node pool that is a node group, with its nodes.
 type group struct {
-	pool      *kubernetesv1beta1.NodePool
-	instances []*computev1beta1.Instance
+	pool *kubernetesv1beta1.NodePool
 }
 
 // poolState is what the adapter remembers of a pool.
@@ -66,9 +62,6 @@ type poolState struct {
 	failure string
 	// epoch is part of the placeholder IDs.
 	epoch int
-	// removing are the names of the instances asked to be removed, which
-	// run on while they are drained.
-	removing map[string]bool
 }
 
 // New returns the provider for cluster's node pools. ctx ends the waits on
@@ -77,7 +70,6 @@ func New(ctx context.Context, cluster Cluster, client *core.Client, log *slog.Lo
 	return &Provider{
 		cluster:       cluster,
 		pools:         kubernetesv1beta1.NewNodePoolClient(client),
-		instances:     computev1beta1.NewInstanceClient(client),
 		types:         computev1beta1.NewInstanceTypeClient(client),
 		log:           log,
 		ctx:           ctx,
@@ -102,50 +94,20 @@ func scalable(pool *kubernetesv1beta1.NodePool) bool {
 func (p *Provider) refresh(ctx context.Context) error {
 	groups := map[string]*group{}
 	present := map[string]bool{}
-	byFullName := map[string]*group{}
-	zones := map[string]bool{}
 	for pool, err := range p.pools.AllNodePools(ctx, &kubernetesv1beta1.ListNodePoolsRequest{Parent: p.cluster.String()}) {
 		if err != nil {
 			return fmt.Errorf("listing the node pools: %w", err)
 		}
 		id := lastSegment(pool.GetName())
 		present[id] = true
-		if !scalable(pool) {
-			continue
-		}
-		g := &group{pool: pool}
-		groups[id] = g
-		byFullName[kubernetesHost+pool.GetName()] = g
-		zones[lastSegment(pool.GetZone())] = true
-	}
-
-	for zone := range zones {
-		parent := "projects/" + p.cluster.Project + "/zones/" + zone
-		for instance, err := range p.instances.AllInstances(ctx, &computev1beta1.ListInstancesRequest{Parent: parent}) {
-			if err != nil {
-				return fmt.Errorf("listing the instances of zone %s: %w", zone, err)
-			}
-			g := byFullName[instance.GetTags()[nodePoolTag]]
-			if g != nil && instance.GetState() != computev1beta1.Instance_TERMINATED {
-				g.instances = append(g.instances, instance)
-			}
+		if scalable(pool) {
+			groups[id] = &group{pool: pool}
 		}
 	}
 
 	for id, g := range groups {
-		slices.SortFunc(g.instances, func(a, b *computev1beta1.Instance) int { return strings.Compare(a.GetName(), b.GetName()) })
-		st := p.stateOf(id)
-		listed := map[string]bool{}
-		for _, instance := range g.instances {
-			listed[instance.GetName()] = true
-		}
-		for name := range st.removing {
-			if !listed[name] {
-				delete(st.removing, name)
-			}
-		}
-		if p.shortage(id, g) == 0 {
-			st.failure = ""
+		if shortage(g) == 0 {
+			p.stateOf(id).failure = ""
 		}
 	}
 	for id := range p.state {
@@ -183,29 +145,23 @@ func (p *Provider) group(ctx context.Context, id string) (*group, error) {
 func (p *Provider) stateOf(id string) *poolState {
 	st := p.state[id]
 	if st == nil {
-		st = &poolState{removing: map[string]bool{}}
+		st = &poolState{}
 		p.state[id] = st
 	}
 	return st
 }
 
-// leaving reports whether an instance is on its way out of its pool.
-func (p *Provider) leaving(id string, instance *computev1beta1.Instance) bool {
-	switch instance.GetState() {
-	case computev1beta1.Instance_SHUTTING_DOWN, computev1beta1.Instance_TERMINATED:
-		return true
-	case computev1beta1.Instance_FAILED:
-		// The pool terminates it and launches another.
-		return true
-	}
-	return p.stateOf(id).removing[instance.GetName()]
+// leaving reports whether a node is on its way out of its pool.
+func leaving(node *kubernetesv1beta1.NodePool_Node) bool {
+	// The pool deletes a failed node's instance and launches another.
+	return node.GetState() == kubernetesv1beta1.NodePool_Node_REMOVING || node.GetState() == kubernetesv1beta1.NodePool_Node_FAILED
 }
 
-// staying counts the instances that stay in the pool.
-func (p *Provider) staying(id string, g *group) int {
+// staying counts the nodes that stay in the pool.
+func staying(g *group) int {
 	n := 0
-	for _, instance := range g.instances {
-		if !p.leaving(id, instance) {
+	for _, node := range g.pool.GetNodes() {
+		if !leaving(node) {
 			n++
 		}
 	}
@@ -213,8 +169,8 @@ func (p *Provider) staying(id string, g *group) int {
 }
 
 // shortage counts the nodes the pool is to have and has no instance for.
-func (p *Provider) shortage(id string, g *group) int {
-	return max(0, int(g.pool.GetNodeCount())-p.staying(id, g))
+func shortage(g *group) int {
+	return max(0, int(g.pool.GetNodeCount())-staying(g))
 }
 
 // apiError is the gRPC error for an error of the Origin Cloud API.

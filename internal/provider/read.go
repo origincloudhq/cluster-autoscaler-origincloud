@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	computev1beta1 "go.origincloud.eu/sdk/compute/v1beta1"
+	kubernetesv1beta1 "go.origincloud.eu/sdk/kubernetes/v1beta1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -25,7 +25,7 @@ const (
 	defaultThresholdPercent = 50
 )
 
-// Refresh reads the node pools and their instances.
+// Refresh reads the node pools and their nodes.
 func (p *Provider) Refresh(ctx context.Context, _ *protos.RefreshRequest) (*protos.RefreshResponse, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -86,12 +86,8 @@ func (p *Provider) NodeGroupForNode(ctx context.Context, req *protos.NodeGroupFo
 		}
 		return none, nil
 	}
-	name, ok := strings.CutPrefix(providerID, providerIDScheme)
-	if !ok {
-		return none, nil
-	}
 	for id, g := range p.groups {
-		if slices.ContainsFunc(g.instances, func(i *computev1beta1.Instance) bool { return i.GetName() == name }) {
+		if slices.ContainsFunc(g.pool.GetNodes(), func(n *kubernetesv1beta1.NodePool_Node) bool { return providerIDOf(n.GetInstance()) == providerID }) {
 			return &protos.NodeGroupForNodeResponse{NodeGroup: nodeGroup(id, g)}, nil
 		}
 	}
@@ -109,8 +105,8 @@ func (p *Provider) NodeGroupTargetSize(ctx context.Context, req *protos.NodeGrou
 	return &protos.NodeGroupTargetSizeResponse{TargetSize: g.pool.GetNodeCount()}, nil
 }
 
-// NodeGroupNodes returns the pool's instances, and a placeholder for every
-// node that has none yet. A placeholder carries the reason its launch is
+// NodeGroupNodes returns the pool's nodes, and a placeholder for every node
+// that has no instance yet. A placeholder carries the reason its launch is
 // refused, when it is.
 func (p *Provider) NodeGroupNodes(ctx context.Context, req *protos.NodeGroupNodesRequest) (*protos.NodeGroupNodesResponse, error) {
 	p.mu.Lock()
@@ -121,23 +117,23 @@ func (p *Provider) NodeGroupNodes(ctx context.Context, req *protos.NodeGroupNode
 		return nil, err
 	}
 	res := &protos.NodeGroupNodesResponse{}
-	for _, instance := range g.instances {
+	for _, node := range g.pool.GetNodes() {
 		state := protos.InstanceStatus_unspecified
 		switch {
-		case p.leaving(id, instance):
+		case leaving(node):
 			state = protos.InstanceStatus_instanceDeleting
-		case instance.GetState() == computev1beta1.Instance_INITIALIZING || instance.GetState() == computev1beta1.Instance_PENDING:
+		case node.GetState() == kubernetesv1beta1.NodePool_Node_PROVISIONING:
 			state = protos.InstanceStatus_instanceCreating
-		case instance.GetState() == computev1beta1.Instance_RUNNING:
+		case node.GetState() == kubernetesv1beta1.NodePool_Node_RUNNING:
 			state = protos.InstanceStatus_instanceRunning
 		}
 		res.Instances = append(res.Instances, &protos.Instance{
-			Id:     providerIDScheme + instance.GetName(),
+			Id:     providerIDOf(node.GetInstance()),
 			Status: &protos.InstanceStatus{InstanceState: state},
 		})
 	}
 	st := p.stateOf(id)
-	for i := range p.shortage(id, g) {
+	for i := range shortage(g) {
 		s := &protos.InstanceStatus{InstanceState: protos.InstanceStatus_instanceCreating}
 		if st.failure != "" {
 			s.ErrorInfo = &protos.InstanceErrorInfo{

@@ -24,7 +24,6 @@ import (
 	"testing"
 	"time"
 
-	computev1beta1 "go.origincloud.eu/sdk/compute/v1beta1"
 	kubernetesv1beta1 "go.origincloud.eu/sdk/kubernetes/v1beta1"
 	"google.golang.org/protobuf/types/known/durationpb"
 	corev1 "k8s.io/api/core/v1"
@@ -39,6 +38,9 @@ import (
 )
 
 const namespace = "default"
+
+// pools are the node pools of the cluster.
+var pools = []string{"np-web", "np-batch"}
 
 type cluster struct {
 	t    *testing.T
@@ -84,9 +86,9 @@ func TestClusterAutoscaler(t *testing.T) {
 	autoscaling := func(maximum int32) *kubernetesv1beta1.NodePool_Autoscaling {
 		return &kubernetesv1beta1.NodePool_Autoscaling{MaxNodeCount: maximum, ScaleDownUnneededDuration: durationpb.New(5 * time.Second)}
 	}
-	for id, maximum := range map[string]int32{"np-web": 2, "np-batch": 2} {
+	for _, id := range pools {
 		fake.AddPool(id, &kubernetesv1beta1.NodePool{
-			Autoscaling: autoscaling(maximum),
+			Autoscaling: autoscaling(2),
 			NodeLabels:  map[string]string{"workload": strings.TrimPrefix(id, "np-")},
 			NodeTaints:  []*kubernetesv1beta1.NodeTaint{{Key: "dedicated", Value: "yes", Effect: kubernetesv1beta1.NodeTaint_NO_SCHEDULE}},
 		})
@@ -241,10 +243,11 @@ func start(t *testing.T, name string, env []string, path string, args ...string)
 func (c *cluster) runNodes(ctx context.Context) {
 	for ctx.Err() == nil {
 		want := map[string]bool{}
-		for _, instance := range c.fake.Instances("") {
-			name := nodeName(instance)
-			want[name] = true
-			c.join(ctx, instance)
+		for _, pool := range pools {
+			for _, node := range c.fake.Nodes(pool) {
+				want[nodeName(node)] = true
+				c.join(ctx, pool, node)
+			}
 		}
 		nodes, err := c.kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 		if err == nil {
@@ -262,18 +265,17 @@ func (c *cluster) runNodes(ctx context.Context) {
 	}
 }
 
-func nodeName(instance *computev1beta1.Instance) string {
-	return instance.Name[strings.LastIndexByte(instance.Name, '/')+1:]
+func nodeName(node *kubernetesv1beta1.NodePool_Node) string {
+	return node.Instance[strings.LastIndexByte(node.Instance, '/')+1:]
 }
 
-func (c *cluster) join(ctx context.Context, instance *computev1beta1.Instance) {
+func (c *cluster) join(ctx context.Context, poolID string, instance *kubernetesv1beta1.NodePool_Node) {
 	nodes := c.kube.CoreV1().Nodes()
 	name := nodeName(instance)
 	if _, err := nodes.Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		return
 	}
-	full := instance.Tags["kubernetes.origincloudapis.eu/node-pool"]
-	pool := c.fake.Pool(full[strings.LastIndexByte(full, '/')+1:])
+	pool := c.fake.Pool(poolID)
 	labels := map[string]string{
 		corev1.LabelHostname:           name,
 		corev1.LabelOSStable:           "linux",
@@ -296,7 +298,7 @@ func (c *cluster) join(ctx context.Context, instance *computev1beta1.Instance) {
 	}
 	node, err := nodes.Create(ctx, &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels},
-		Spec:       corev1.NodeSpec{ProviderID: "origincloud://" + instance.Name},
+		Spec:       corev1.NodeSpec{ProviderID: "origincloud://" + strings.TrimPrefix(instance.Instance, "//compute.origincloudapis.eu/")},
 	}, metav1.CreateOptions{})
 	if err != nil {
 		return
@@ -394,13 +396,13 @@ func (c *cluster) waitForNodes(pool string, n int) []string {
 	var names []string
 	c.wait(fmt.Sprintf("%d nodes of %s", n, pool), func() (bool, string) {
 		names = nil
-		for _, instance := range c.fake.Instances(pool) {
+		for _, instance := range c.fake.Nodes(pool) {
 			node, err := c.kube.CoreV1().Nodes().Get(context.Background(), nodeName(instance), metav1.GetOptions{})
 			if err == nil && len(node.Status.Conditions) > 0 {
 				names = append(names, node.Name)
 			}
 		}
-		return len(names) == n && len(c.fake.Instances(pool)) == n, fmt.Sprintf("%q", names)
+		return len(names) == n && len(c.fake.Nodes(pool)) == n, fmt.Sprintf("%q", names)
 	})
 	return names
 }

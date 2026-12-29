@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	computev1beta1 "go.origincloud.eu/sdk/compute/v1beta1"
 	"go.origincloud.eu/sdk/core"
 	kubernetesv1beta1 "go.origincloud.eu/sdk/kubernetes/v1beta1"
 	"google.golang.org/grpc"
@@ -36,6 +35,12 @@ func serve(t *testing.T) (*fakeapi.Server, protos.CloudProviderClient) {
 	t.Helper()
 	fake := fakeapi.New()
 	t.Cleanup(fake.Close)
+	return fake, connect(t, fake)
+}
+
+// connect starts a provider over fake and returns a client of it.
+func connect(t *testing.T, fake *fakeapi.Server) protos.CloudProviderClient {
+	t.Helper()
 	client, err := core.NewClient(t.Context(), core.WithCredentials(core.AccessToken("access-test")),
 		core.WithEndpoint(fake.URL), core.WithImpersonateServiceAccount(""), core.WithMaxAttempts(1))
 	if err != nil {
@@ -64,7 +69,7 @@ func serve(t *testing.T) (*fakeapi.Server, protos.CloudProviderClient) {
 		cancel()
 		p.Wait()
 	})
-	return fake, protos.NewCloudProviderClient(conn)
+	return protos.NewCloudProviderClient(conn)
 }
 
 func refresh(t *testing.T, c protos.CloudProviderClient) {
@@ -157,7 +162,7 @@ func TestOnlyAutoscaledPoolsThatCanBeScaledAreNodeGroups(t *testing.T) {
 
 	// A node of a pool that is no group is left alone.
 	res, err := c.NodeGroupForNode(t.Context(), &protos.NodeGroupForNodeRequest{Node: &protos.ExternalGrpcNode{
-		ProviderID: "origincloud://" + fake.Instances("np-off")[0].GetName(),
+		ProviderID: providerIDOf(fake.Nodes("np-off")[0].GetInstance()),
 	}})
 	if err != nil || res.GetNodeGroup().GetId() != "" {
 		t.Fatalf("group of a node of an unscaled pool = %v, %v", res.GetNodeGroup(), err)
@@ -179,12 +184,12 @@ func TestNodesAreMatchedByProviderID(t *testing.T) {
 
 	for _, id := range []string{"np-a", "np-b"} {
 		got := nodes(t, c, id)
-		instances := fake.Instances(id)
-		if len(got) != len(instances) {
-			t.Fatalf("%s has %d nodes, want %d", id, len(got), len(instances))
+		want := fake.Nodes(id)
+		if len(got) != len(want) {
+			t.Fatalf("%s has %d nodes, want %d", id, len(got), len(want))
 		}
-		for i, instance := range instances {
-			providerID := "origincloud://" + instance.GetName()
+		for i, node := range want {
+			providerID := "origincloud://" + strings.TrimPrefix(node.GetInstance(), "//compute.origincloudapis.eu/")
 			if got[i].GetId() != providerID || got[i].GetStatus().GetInstanceState() != protos.InstanceStatus_instanceRunning {
 				t.Fatalf("node %d of %s = %v, want %s running", i, id, got[i], providerID)
 			}
@@ -329,17 +334,18 @@ func TestDeleteNodesRemovesTheChosenNodes(t *testing.T) {
 	fake.AddPool("np-a", autoscaled(3, 1, 5))
 	fake.AddPool("np-b", autoscaled(1, 0, 5))
 	refresh(t, c)
-	instances := fake.Instances("np-a")
-	second := "origincloud://" + instances[1].GetName()
-	other := "origincloud://" + fake.Instances("np-b")[0].GetName()
+	instances := fake.Nodes("np-a")
+	second := providerIDOf(instances[1].GetInstance())
+	other := providerIDOf(fake.Nodes("np-b")[0].GetInstance())
 
 	// A node of another pool: nothing is removed.
 	wantCode(t, deleteNodes(t, c, "np-a", second, other), codes.InvalidArgument)
 	// Below the minimum: nothing is removed.
-	wantCode(t, deleteNodes(t, c, "np-a", second, "origincloud://"+instances[0].GetName(), "origincloud://"+instances[2].GetName()),
+	wantCode(t, deleteNodes(t, c, "np-a", second, providerIDOf(instances[0].GetInstance()), providerIDOf(instances[2].GetInstance())),
 		codes.FailedPrecondition)
 	wantCalls(t, fake)
 
+	fake.Drain(true)
 	if err := deleteNodes(t, c, "np-a", second); err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +353,7 @@ func TestDeleteNodesRemovesTheChosenNodes(t *testing.T) {
 	if got := targetSize(t, c, "np-a"); got != 2 {
 		t.Fatalf("target size = %d, want 2", got)
 	}
-	// Still listed until the next refresh, and on its way out.
+	// Still listed while it is drained, and on its way out.
 	got := nodes(t, c, "np-a")
 	if len(got) != 3 || got[1].GetStatus().GetInstanceState() != protos.InstanceStatus_instanceDeleting {
 		t.Fatalf("nodes = %v", got)
@@ -363,7 +369,7 @@ func TestDeleteNodesRefusesAPoolWithoutAutoscaling(t *testing.T) {
 	fake, c := serve(t)
 	fake.AddPool("np-a", autoscaled(2, 0, 5))
 	refresh(t, c)
-	providerID := "origincloud://" + fake.Instances("np-a")[0].GetName()
+	providerID := providerIDOf(fake.Nodes("np-a")[0].GetInstance())
 
 	// Autoscaling is turned off after the refresh; the API would still
 	// remove the node.
@@ -470,17 +476,66 @@ func TestAFailedRefreshKeepsWhatWasRead(t *testing.T) {
 	}
 }
 
-func TestInstancesOnTheirWayOutAreNotCounted(t *testing.T) {
+// states returns the states of the group's nodes and placeholders, in order.
+func states(t *testing.T, c protos.CloudProviderClient, id string) []protos.InstanceStatus_InstanceState {
+	t.Helper()
+	var out []protos.InstanceStatus_InstanceState
+	for _, n := range nodes(t, c, id) {
+		out = append(out, n.GetStatus().GetInstanceState())
+	}
+	return out
+}
+
+func TestNodeStatesComeFromThePool(t *testing.T) {
+	fake, c := serve(t)
+	fake.AddPool("np-a", autoscaled(5, 0, 5))
+	for i, state := range []kubernetesv1beta1.NodePool_Node_State{
+		kubernetesv1beta1.NodePool_Node_PROVISIONING, kubernetesv1beta1.NodePool_Node_RUNNING,
+		kubernetesv1beta1.NodePool_Node_STOPPED, kubernetesv1beta1.NodePool_Node_REMOVING,
+		kubernetesv1beta1.NodePool_Node_FAILED,
+	} {
+		fake.SetNodeState(fake.Nodes("np-a")[i].GetInstance(), state)
+	}
+	refresh(t, c)
+	// The leaving two aren't counted: as many nodes are still to come.
+	want := []protos.InstanceStatus_InstanceState{
+		protos.InstanceStatus_instanceCreating, protos.InstanceStatus_instanceRunning,
+		protos.InstanceStatus_unspecified, protos.InstanceStatus_instanceDeleting,
+		protos.InstanceStatus_instanceDeleting,
+		protos.InstanceStatus_instanceCreating, protos.InstanceStatus_instanceCreating,
+	}
+	if got := states(t, c, "np-a"); !slices.Equal(got, want) {
+		t.Fatalf("states = %v, want %v", got, want)
+	}
+}
+
+func TestANodeBeingRemovedIsDeletingAfterARestart(t *testing.T) {
 	fake, c := serve(t)
 	fake.AddPool("np-a", autoscaled(2, 0, 3))
-	instances := fake.Instances("np-a")
-	fake.SetInstanceState(instances[0].GetName(), computev1beta1.Instance_TERMINATED)
-	fake.SetInstanceState(instances[1].GetName(), computev1beta1.Instance_FAILED)
+	providerID := providerIDOf(fake.Nodes("np-a")[0].GetInstance())
+	fake.Drain(true)
 	refresh(t, c)
-	got := nodes(t, c, "np-a")
-	// The failed one is being replaced, and two nodes are still to come.
-	if len(got) != 3 || got[0].GetStatus().GetInstanceState() != protos.InstanceStatus_instanceDeleting {
-		t.Fatalf("nodes = %v", got)
+	if err := deleteNodes(t, c, "np-a", providerID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Another adapter, which knows only what the API says.
+	restarted := connect(t, fake)
+	refresh(t, restarted)
+	want := []protos.InstanceStatus_InstanceState{protos.InstanceStatus_instanceDeleting, protos.InstanceStatus_instanceRunning}
+	if got := states(t, restarted, "np-a"); !slices.Equal(got, want) {
+		t.Fatalf("states = %v, want %v", got, want)
+	}
+	if err := deleteNodes(t, restarted, "np-a", providerID); err != nil {
+		t.Fatal(err)
+	}
+	wantCalls(t, fake, "removeNodes np-a 1")
+
+	// The node is drained.
+	fake.Drain(false)
+	refresh(t, restarted)
+	if got := states(t, restarted, "np-a"); !slices.Equal(got, want[1:]) {
+		t.Fatalf("states = %v, want %v", got, want[1:])
 	}
 }
 
